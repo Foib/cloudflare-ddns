@@ -95,6 +95,14 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, s.body)
 }
 
+// received returns how many requests arrived since the last call to expect. The
+// server records them in its own goroutine.
+func (f *fake) received() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
+}
+
 // expect checks the requests received since the last call.
 func (f *fake) expect(want ...string) {
 	f.t.Helper()
@@ -171,8 +179,8 @@ func TestRetries(t *testing.T) {
 				t.Errorf("error contains the token: %v", err)
 			}
 
-			if len(f.requests) != tc.requests {
-				t.Errorf("%d requests, want %d", len(f.requests), tc.requests)
+			if got := f.received(); got != tc.requests {
+				t.Errorf("%d requests, want %d", got, tc.requests)
 			}
 
 			for i, d := range f.slept {
@@ -292,8 +300,8 @@ func TestRateLimitPause(t *testing.T) {
 				t.Errorf("got %v, want a rate limit error", err)
 			}
 
-			if len(f.requests) != 1 {
-				t.Errorf("%d requests during the pause, want none", len(f.requests)-1)
+			if got := f.received(); got != 1 {
+				t.Errorf("%d requests during the pause, want none", got-1)
 			}
 
 			f.clock = start.Add(tc.want)

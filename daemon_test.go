@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,11 +23,17 @@ import (
 // network passes requests on without real connections, or fails them all. Real
 // connections don't work with synctest's clock.
 type network struct {
+	// mu guards down and everything handler touches, which the test changes
+	// while the daemon runs in another goroutine.
+	mu      sync.Mutex
 	handler http.Handler
 	down    bool
 }
 
 func (n *network) RoundTrip(req *http.Request) (*http.Response, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
 	if n.down {
 		return nil, errors.New("network is down")
 	}
@@ -33,6 +41,18 @@ func (n *network) RoundTrip(req *http.Request) (*http.Response, error) {
 	recorder := httptest.NewRecorder()
 	n.handler.ServeHTTP(recorder, req)
 	return recorder.Result(), nil
+}
+
+// lockedWriter writes to w while holding mu.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 // TestDaemon runs the daemon for hours, on a fake clock, with the real client.
@@ -56,12 +76,23 @@ func TestDaemon(t *testing.T) {
 	defer func() { http.DefaultTransport = original }()
 
 	synctest.Test(t, func(t *testing.T) {
+		// The daemon runs in its own goroutine. net.mu guards everything it
+		// shares with the test: the network, the records, the address and the log.
+		locked := func(change func()) {
+			net.mu.Lock()
+			defer net.mu.Unlock()
+			change()
+		}
+
 		address, detectable := "1.1.1.1", false
 		var stdout, stderr bytes.Buffer
 		a := &app{
 			stdout: &stdout,
-			stderr: &stderr,
+			stderr: lockedWriter{&net.mu, &stderr},
 			detect: func(context.Context, publicip.Family) (netip.Addr, error) {
+				net.mu.Lock()
+				defer net.mu.Unlock()
+
 				if !detectable {
 					return netip.Addr{}, errors.New("first cause\nsecond cause")
 				}
@@ -91,6 +122,9 @@ func TestDaemon(t *testing.T) {
 			t.Helper()
 			time.Sleep(d)
 			synctest.Wait()
+			net.mu.Lock()
+			defer net.mu.Unlock()
+
 			if got := c.records[0]["content"]; got != content {
 				t.Errorf("record is %v, want %s", got, content)
 			}
@@ -120,37 +154,39 @@ func TestDaemon(t *testing.T) {
 
 		// Started before the network is ready, as after a reboot.
 		after(0, "2.2.2.2", 0, "started", "first cause; second cause", "level=WARN msg=skipped name=home.example.com type=A")
-		detectable = true
+		locked(func() { detectable = true })
 		after(40*time.Second, "2.2.2.2", 0, "network is down") // includes the retries of the client
-		net.down = false
+		locked(func() { net.down = false })
 		after(time.Minute+10*time.Second, "1.1.1.1", 1, `level=INFO msg=updated name=home.example.com type=A change="2.2.2.2 -> 1.1.1.1, comment: \"mine\" -> \"cf-ddns synced\""`)
 
 		// Nothing to do, and nothing logged.
 		after(time.Hour, "1.1.1.1", 0)
 
 		// Someone edits the record.
-		c.records[0]["content"] = "3.3.3.3"
+		locked(func() { c.records[0]["content"] = "3.3.3.3" })
 		after(5*time.Minute, "1.1.1.1", 1, `change="3.3.3.3 -> 1.1.1.1"`)
 
 		// The address changes.
-		address = "9.9.9.9"
+		locked(func() { address = "9.9.9.9" })
 		after(5*time.Minute, "9.9.9.9", 1, `change="1.1.1.1 -> 9.9.9.9"`)
 
 		// A long outage, with a new address at the end.
-		net.down, detectable = true, false
+		locked(func() { net.down, detectable = true, false })
 		after(3*time.Hour, "9.9.9.9", 0, "detecting the public address failed")
-		net.down, detectable, address = false, true, "8.8.8.8"
+		locked(func() { net.down, detectable, address = false, true, "8.8.8.8" })
 		after(5*time.Minute, "8.8.8.8", 1, `change="9.9.9.9 -> 8.8.8.8"`)
 
 		// Cloudflare is unreachable although detection works.
-		net.down, address = true, "7.7.7.7"
+		locked(func() { net.down, address = true, "7.7.7.7" })
 		after(time.Hour, "8.8.8.8", 0, "network is down")
-		net.down = false
+		locked(func() { net.down = false })
 		after(6*time.Minute, "7.7.7.7", 1, `change="8.8.8.8 -> 7.7.7.7"`)
 
-		if c.records[0]["comment"] != "cf-ddns synced" || len(c.records) != 1 {
-			t.Errorf("records: %v", c.records)
-		}
+		locked(func() {
+			if c.records[0]["comment"] != "cf-ddns synced" || len(c.records) != 1 {
+				t.Errorf("records: %v", c.records)
+			}
+		})
 
 		cancel()
 		if got := <-code; got != exitOK {
