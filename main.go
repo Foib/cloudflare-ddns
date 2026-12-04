@@ -1,200 +1,336 @@
+// Command cloudflare-ddns keeps Cloudflare DNS records pointed at the public IP of the network it runs on
 package main
 
 import (
-	"bytes"
-	"encoding/json"
+	"bufio"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
+	"io/fs"
+	"net/netip"
 	"os"
-	"time"
+	"os/signal"
+	"runtime/debug"
+	"strings"
+	"syscall"
+
+	"github.com/Foib/cloudflare-ddns/internal/cloudflare"
+	"github.com/Foib/cloudflare-ddns/internal/config"
+	"github.com/Foib/cloudflare-ddns/internal/ddns"
+	"github.com/Foib/cloudflare-ddns/internal/publicip"
+	"github.com/Foib/cloudflare-ddns/internal/setup"
 )
 
-type Payload struct {
-	Content string
-	Name    string
-	Proxied bool
-	Type    string
-	Comment string
-	Id      string
-	Ttl     int
+const (
+	exitOK     = 0
+	exitFailed = 1 // the command ran but did not succeed
+	exitUsage  = 2 // bad arguments, configuration or token
+)
+
+const usage = `Keeps Cloudflare DNS records pointed at your public IP.
+
+Usage:
+  cloudflare-ddns setup                              ask for everything needed to start
+  cloudflare-ddns check  [-config path]              check configuration, IP detection and DNS access
+  cloudflare-ddns once   [-config path] [-dry-run]   update records once and exit
+  cloudflare-ddns run    [-config path] [-dry-run]   keep records up to date
+  cloudflare-ddns version                            print the version
+
+With -verbose, run also logs records that are already up to date.
+
+The API token is read from CLOUDFLARE_API_TOKEN, from the file named by
+CLOUDFLARE_API_TOKEN_FILE, or from where setup saved it, in this order.
+`
+
+// version is set at release time with -ldflags "-X main.version=..."
+var version = ""
+
+// app holds what the program uses from outside, so that tests can replace it.
+type app struct {
+	getenv         func(string) string
+	stdin          io.Reader
+	stdout, stderr io.Writer
+	isTerminal     func() bool
+	readSecret     func() (string, error)
+	paths          func() (config.Paths, error)
+	detect         func(context.Context, publicip.Family) (netip.Addr, error)
+	newDNS         func(config.Token) dnsClient
 }
 
-type CloudflareParams struct {
-	ZoneId        string `json:"zoneId"`
-	DnsRecordId   string `json:"dnsRecordId"`
-	ApiEmail      string `json:"apiEmail"`
-	ApiKey        string `json:"apiKey"`
-	DnsRecordName string `json:"dnsRecordName"`
-	Comment       string `json:"comment"`
-	Proxied       bool   `json:"proxied"`
-	Ttl           int    `json:"ttl"`
-}
-
-type Config struct {
-	IntervalSeconds  int              `json:"intervalSeconds"`
-	CloudflareParams CloudflareParams `json:"cloudflareParams"`
+type dnsClient interface {
+	setup.DNS
+	ddns.DNS
 }
 
 func main() {
-	lastPublicIp := getip()
-
-	var intervalSeconds, cfTtl int
-	var cfProxied, generateConfig, forceFirst bool
-	var cfZoneId, cfDnsRecordId, cfApiEmail, cfApiKey, cfDnsRecordName, cfComment, configFilePath string
-	flag.IntVar(&intervalSeconds, "interval", 600, "Interval in seconds to check for IP changes")
-	flag.StringVar(&configFilePath, "config", "", "Path to the config file")
-	flag.BoolVar(&generateConfig, "generate", false, "Generate a config file with the provided parameters")
-	flag.BoolVar(&forceFirst, "force", false, "Force the first update to Cloudflare")
-	flag.StringVar(&cfZoneId, "zone", "", "Cloudflare Zone ID")
-	flag.StringVar(&cfDnsRecordId, "record", "", "Cloudflare DNS Record ID")
-	flag.StringVar(&cfApiEmail, "email", "", "Cloudflare API Email")
-	flag.StringVar(&cfApiKey, "key", "", "Cloudflare API Key")
-	flag.StringVar(&cfDnsRecordName, "name", "", "Cloudflare DNS Record Name")
-	flag.StringVar(&cfComment, "comment", "", "Comment about the DNS Record")
-	flag.BoolVar(&cfProxied, "proxied", false, "Whether the DNS Record is proxied by Cloudflare or not")
-	flag.IntVar(&cfTtl, "ttl", 3600, "TTL of the DNS Record")
-	flag.Parse()
-
-	if generateConfig {
-		config := Config{
-			IntervalSeconds: intervalSeconds,
-			CloudflareParams: CloudflareParams{
-				ZoneId:        cfZoneId,
-				DnsRecordId:   cfDnsRecordId,
-				ApiEmail:      cfApiEmail,
-				ApiKey:        cfApiKey,
-				DnsRecordName: cfDnsRecordName,
-				Comment:       cfComment,
-				Proxied:       cfProxied,
-				Ttl:           cfTtl,
-			},
-		}
-
-		configJson, err := json.MarshalIndent(config, "", "    ")
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-
-		err = os.WriteFile("config.json", configJson, 0644)
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-
-		fmt.Println("Config file generated successfully")
+	a := &app{
+		getenv:     os.Getenv,
+		stdin:      os.Stdin,
+		stdout:     os.Stdout,
+		stderr:     os.Stderr,
+		isTerminal: isTerminal,
+		readSecret: readSecret,
+		paths:      config.DefaultPaths,
+		detect:     publicip.New().Detect,
+		newDNS:     func(token config.Token) dnsClient { return cloudflare.New(token) },
 	}
 
-	if configFilePath != "" {
-		config, err := readConfig(configFilePath)
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
+	os.Exit(a.run(os.Args[1:]))
+}
 
-		intervalSeconds = config.IntervalSeconds
-		cfZoneId = config.CloudflareParams.ZoneId
-		cfDnsRecordId = config.CloudflareParams.DnsRecordId
-		cfApiEmail = config.CloudflareParams.ApiEmail
-		cfApiKey = config.CloudflareParams.ApiKey
-		cfDnsRecordName = config.CloudflareParams.DnsRecordName
-		cfComment = config.CloudflareParams.Comment
-		cfProxied = config.CloudflareParams.Proxied
-		cfTtl = config.CloudflareParams.Ttl
+// run executes a command line and returns the exit code.
+func (a *app) run(args []string) int {
+	stdout, stderr := a.stdout, a.stderr
+
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
 	}
 
-	for {
-		currentPublicIp := getip()
-		if lastPublicIp != currentPublicIp || forceFirst {
-			if !forceFirst {
-				fmt.Println("IP changed: ", lastPublicIp, " -> ", currentPublicIp)
-			}
+	command, args := args[0], args[1:]
 
-			updateCloudflare(currentPublicIp, cfZoneId, cfDnsRecordId, cfApiEmail, cfApiKey, cfDnsRecordName, cfComment, cfProxied)
-			lastPublicIp = currentPublicIp
-
-			forceFirst = false
+	switch command {
+	case "run", "once", "check":
+	case "setup", "version":
+		if len(args) > 0 {
+			return usageError(stderr, command+" takes no arguments")
 		}
 
-		time.Sleep(time.Duration(intervalSeconds) * time.Second)
+		if command == "setup" {
+			return a.setup(context.Background())
+		}
+
+		fmt.Fprintln(stdout, versionString())
+		return exitOK
+
+	case "help", "-h", "-help", "--help":
+		fmt.Fprint(stdout, usage)
+		return exitOK
+
+	default:
+		return usageError(stderr, fmt.Sprintf("unknown command %q", command))
+	}
+
+	opts, err := parseFlags(command, args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(stdout, usage)
+		return exitOK
+	}
+
+	if err != nil {
+		return usageError(stderr, err.Error())
+	}
+
+	// Without a home folder, as in some services, there are no default paths.
+	// That only matters if one is needed.
+	paths, pathsErr := a.paths()
+
+	// Report config and token problems together.
+	cfg, cfgErr := loadConfig(opts.configPath, paths.Config, pathsErr)
+	creds, tokenErr := config.LoadToken(a.getenv, paths.Token)
+	if err := errors.Join(cfgErr, tokenErr); err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitUsage
+	}
+
+	if creds.Warning != "" {
+		fmt.Fprintln(stderr, "Warning:", creds.Warning)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// After the first signal, another one ends the program at once.
+	context.AfterFunc(ctx, stop)
+
+	switch command {
+	case "check":
+		return a.check(ctx, cfg, creds)
+
+	case "once":
+		return a.once(ctx, cfg, creds, opts.dryRun)
+
+	default:
+		return a.daemon(ctx, cfg, creds, opts)
 	}
 }
 
-func getip() string {
-	req, err := http.Get("https://checkip.amazonaws.com/")
-	if err != nil {
-		return err.Error()
-	}
-	defer req.Body.Close()
-
-	body, err := io.ReadAll(req.Body)
-
-	if err != nil {
-		return err.Error()
+func loadConfig(path, defaultPath string, defaultErr error) (*config.Config, error) {
+	if path != "" {
+		return config.Load(path)
 	}
 
-	return string(body)
+	if defaultErr != nil {
+		return nil, fmt.Errorf("%w; use -config", defaultErr)
+	}
+
+	cfg, err := config.Load(defaultPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("no configuration at %s: run \"cloudflare-ddns setup\" or use -config", defaultPath)
+	}
+
+	return cfg, err
 }
 
-func readConfig(configFilePath string) (Config, error) {
-	var config Config
-	file, err := os.ReadFile(configFilePath)
-	if err != nil {
-		return config, err
+func (a *app) setup(ctx context.Context) int {
+	if !a.isTerminal() {
+		fmt.Fprintln(a.stderr, "setup asks questions and needs a terminal. On Windows, use PowerShell or Command Prompt.")
+		return exitUsage
 	}
 
-	err = json.Unmarshal(file, &config)
+	paths, err := a.paths()
 	if err != nil {
-		return config, err
+		fmt.Fprintln(a.stderr, err)
+		return exitFailed
 	}
 
-	return config, nil
+	s := &setup.Setup{
+		In:         bufio.NewReader(a.stdin),
+		Out:        a.stdout,
+		ReadSecret: a.readSecret,
+		NewDNS:     func(token config.Token) setup.DNS { return a.newDNS(token) },
+		Getenv:     a.getenv,
+		Paths:      paths,
+	}
+
+	if err := s.Run(ctx); err != nil {
+		fmt.Fprintf(a.stderr, "\n%v\n", err)
+		return exitFailed
+	}
+
+	return exitOK
 }
 
-func updateCloudflare(newIp, cfZoneId, cfDnsRecordId, cfApiEmail, cfApiKey, cfDnsRecordName, cfComment string, cfProxied bool) {
-	req, err := http.NewRequest("PATCH", fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/dns_records/%s", cfZoneId, cfDnsRecordId), nil)
-	if err != nil {
-		fmt.Println(err)
-		return
+// check prints the configuration, the detected addresses and the existing
+// records. It changes nothing.
+func (a *app) check(ctx context.Context, cfg *config.Config, creds config.Credentials) int {
+	dns := a.newDNS(creds.Token)
+
+	printConfig(a.stdout, cfg)
+	fmt.Fprintf(a.stdout, "Token:    from %s\n", creds.Source)
+	fmt.Fprintln(a.stdout, "\nConfiguration is valid.")
+
+	code := exitOK
+	for _, t := range ddns.Types(cfg) {
+		family := ddns.Family(t)
+		addr, err := a.detect(ctx, family)
+		if err != nil {
+			fmt.Fprintln(a.stderr, err)
+			code = exitFailed
+			continue
+		}
+
+		fmt.Fprintf(a.stdout, "Public %s address: %s\n", family, addr)
 	}
 
-	req.Header.Add("Content-Type", "application/json")
-	req.Header.Add("X-Auth-Email", cfApiEmail)
-	req.Header.Add("X-Auth-Key", cfApiKey)
+	readable := true
+	for _, rec := range cfg.Records {
+		_, records, err := ddns.Read(ctx, dns, rec)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "%s: %v\n", rec.Name, err)
+			readable = false
+			continue
+		}
 
-	payload := &Payload{
-		Type:    "A",
-		Name:    cfDnsRecordName,
-		Content: newIp,
-		Comment: cfComment,
-		Ttl:     3600,
-		Proxied: cfProxied,
-		Id:      cfDnsRecordId,
-	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
+		if len(records) == 0 {
+			fmt.Fprintf(a.stdout, "Cloudflare has no records for %s\n", rec.Name)
+		}
 
-	req.Body = io.NopCloser(bytes.NewReader(b))
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Println(err)
-		return
+		for _, r := range records {
+			fmt.Fprintf(a.stdout, "Cloudflare has %s %s %s (ttl: %s, proxied: %t)\n",
+				r.Name, r.Type, r.Content, formatTTL(r.TTL), r.Proxied)
+		}
 	}
 
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		fmt.Println(err)
-		return
+	if !readable {
+		return exitFailed
 	}
 
-	fmt.Println(string(body))
+	fmt.Fprintln(a.stdout, "The token can read DNS. Whether it can write can only be seen by changing a record.")
+	return code
+}
+
+func formatTTL(ttl int) string {
+	if ttl == config.TTLAuto {
+		return "automatic"
+	}
+
+	return fmt.Sprint(ttl)
+}
+
+type options struct {
+	configPath string // empty means the default
+	dryRun     bool
+	verbose    bool
+}
+
+func parseFlags(command string, args []string) (options, error) {
+	var opts options
+
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard) // errors and usage are printed by the caller
+
+	flags.StringVar(&opts.configPath, "config", "", "")
+	if command != "check" {
+		flags.BoolVar(&opts.dryRun, "dry-run", false, "")
+	}
+
+	if command == "run" {
+		flags.BoolVar(&opts.verbose, "verbose", false, "")
+	}
+
+	if err := flags.Parse(args); err != nil {
+		return options{}, err
+	}
+
+	if flags.NArg() > 0 {
+		return options{}, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+
+	return opts, nil
+}
+
+func usageError(stderr io.Writer, message string) int {
+	fmt.Fprintf(stderr, "%s\n\n%s", message, usage)
+	return exitUsage
+}
+
+func printConfig(w io.Writer, cfg *config.Config) {
+	fmt.Fprintf(w, "Interval: %s\n", cfg.Interval)
+	for _, rec := range cfg.Records {
+		types := make([]string, len(rec.Types))
+		for i, t := range rec.Types {
+			types[i] = string(t)
+		}
+
+		ttl, proxied, missing := "keep", "keep", "error"
+		if rec.TTL != nil {
+			ttl = formatTTL(*rec.TTL)
+		}
+
+		if rec.Proxied != nil {
+			proxied = fmt.Sprint(*rec.Proxied)
+		}
+
+		if rec.Create {
+			missing = "create"
+		}
+
+		fmt.Fprintf(w, "Record:   %s %s (ttl: %s, proxied: %s, if missing: %s)\n",
+			rec.Name, strings.Join(types, "+"), ttl, proxied, missing)
+	}
+}
+
+func versionString() string {
+	if version != "" {
+		return version
+	}
+
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+
+	return "unknown"
 }

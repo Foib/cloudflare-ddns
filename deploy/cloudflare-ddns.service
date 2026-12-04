@@ -1,0 +1,47 @@
+# For /etc/systemd/system/. Needs systemd 250 or newer. Expects:
+#   /usr/local/bin/cloudflare-ddns
+#   /etc/cloudflare-ddns/config.toml
+#   /etc/cloudflare-ddns/token         owned by root, mode 0600
+
+[Unit]
+Description=Cloudflare dynamic DNS client
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cloudflare-ddns run -config /etc/cloudflare-ddns/config.toml
+
+# systemd reads the token as root and hands a copy to the service only.
+LoadCredential=token:/etc/cloudflare-ddns/token
+Environment=CLOUDFLARE_API_TOKEN_FILE=%d/token
+
+Restart=on-failure
+RestartSec=30
+
+# A wrong configuration doesn't fix itself.
+RestartPreventExitStatus=2
+
+DynamicUser=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

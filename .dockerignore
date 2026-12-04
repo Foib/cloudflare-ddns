@@ -1,0 +1,6 @@
+# Only what the build needs. In particular, no .env and no .git.
+*
+!go.mod
+!go.sum
+!*.go
+!internal

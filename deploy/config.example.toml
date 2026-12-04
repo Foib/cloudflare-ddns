@@ -1,0 +1,13 @@
+# How often to check the public IP, in seconds. Minimum 60, default 300.
+interval = 300
+
+# The API token is not set here. "cloudflare-ddns setup" saves it separately.
+# On a server, use the environment variable CLOUDFLARE_API_TOKEN or CLOUDFLARE_API_TOKEN_FILE with a path to a file.
+
+[[record]]
+name = "home.example.com"
+# types = ["A", "AAAA"]   # default: ["A"]
+# zone_id = ""            # 32 hex characters; default: looked up by name
+# ttl = 60                # 1 = automatic, otherwise 60-86400; default: keep
+# proxied = false         # default: keep
+# create = true           # create the record if it is missing; default: false

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - run: go vet ./...
+
+      # Compiles the live tests too, without running them.
+      - run: go vet -tags live ./...
+      - run: go test -race ./...
+
+  package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - run: test -z "$(gofmt -l .)"
+      - run: go mod tidy -diff
+      - run: sh deploy/build-release.sh ci
+
+      # The check needs the program to be where the unit expects it.
+      - run: sudo install dist/cloudflare-ddns_linux_amd64 /usr/local/bin/cloudflare-ddns
+      - run: systemd-analyze verify --man=no deploy/cloudflare-ddns.service
+      - run: docker build -f deploy/Dockerfile -t cloudflare-ddns .
+      - run: docker run --rm cloudflare-ddns version
