@@ -47,8 +47,16 @@ func (c *console) DetectionFailed(_ publicip.Family, err error) {
 }
 
 func (c *console) Done(change ddns.Change, err error) {
-	name := fmt.Sprintf("%s %s", change.Name, change.Type)
+	w := c.out
+	if err != nil {
+		w = c.err
+	}
 
+	fmt.Fprintf(w, "%s %s: %s\n", change.Name, change.Type, describe(change, err, c.dryRun))
+}
+
+// describe says what happened to a record, without its name.
+func describe(change ddns.Change, err error, dryRun bool) string {
 	if err != nil {
 		what := "failed"
 		switch change.Action {
@@ -62,27 +70,24 @@ func (c *console) Done(change ddns.Change, err error) {
 			what = "updating failed"
 		}
 
-		fmt.Fprintf(c.err, "%s: %s: %v\n", name, what, err)
-		return
+		return fmt.Sprintf("%s: %v", what, err)
 	}
 
 	created, updated := "created", "updated"
-	if c.dryRun {
+	if dryRun {
 		created, updated = "would create", "would update"
 	}
 
 	switch change.Action {
-	case ddns.Keep:
-		fmt.Fprintf(c.out, "%s: up to date (%s)\n", name, change.Before.Content)
-
 	case ddns.Create:
 		after := change.After
-		fmt.Fprintf(c.out, "%s: %s (%s, ttl: %s, proxied: %t)\n",
-			name, created, after.Content, formatTTL(after.TTL), after.Proxied)
+		return fmt.Sprintf("%s (%s, ttl: %s, proxied: %t)", created, after.Content, formatTTL(after.TTL), after.Proxied)
 
 	case ddns.Update:
-		fmt.Fprintf(c.out, "%s: %s (%s)\n", name, updated, differences(change))
+		return fmt.Sprintf("%s (%s)", updated, differences(change))
 	}
+
+	return fmt.Sprintf("up to date (%s)", change.Before.Content)
 }
 
 func differences(change ddns.Change) string {

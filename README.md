@@ -95,17 +95,24 @@ Run `cloudflare-ddns check` after a change. A running program has to be restarte
 | `check` | Show the configuration, your address and the existing records |
 | `once` | Update the records once |
 | `run` | Keep updating until stopped |
+| `gui` | Windows only: like `run`, with a [control window](#control-window) |
 | `version` | Print the version |
 
-`check`, `once` and `run` accept `-config path`. `once` and `run` accept `-dry-run`, which changes nothing. `run` accepts `-verbose`.
+`check`, `once`, `run` and `gui` accept `-config path`. `once`, `run` and `gui` accept `-dry-run`, which changes nothing. `run` accepts `-verbose`. `gui` accepts `-hidden`, which starts it with only the tray icon.
 
 Exit codes: 0 success, 1 something failed, 2 wrong arguments, configuration or token.
+
+## Control window
+
+On Windows, `cloudflare-ddns gui` keeps the records up to date like `run`, and shows an icon in the notification area. Its color says how things are: green when every record is up to date, red when one has a problem, gray while paused. Click it to open a window with your public address, what happened to each record, and the recent changes, with buttons to update now, pause, show the configuration file, and quit. Right-click it for a menu.
+
+Closing the window leaves the program running in the notification area. Starting it a second time opens the window of the running one. The program reads the configuration when it starts: after a change, quit and start it again.
 
 ## Running in the background
 
 ### Windows
 
-**While you are signed in:** press Win+R, enter `shell:startup`, and create a shortcut there to `cloudflare-ddns.exe`. In its properties, add ` run` after the path in *Target* and set *Run* to *Minimized*.
+**While you are signed in:** press Win+R, enter `shell:startup`, and create a shortcut there to `cloudflare-ddns.exe`. In its properties, add ` gui -hidden` after the path in *Target* for the [control window](#control-window), or ` run` without it, and set *Run* to *Minimized*.
 
 **Also while nobody is signed in:** open PowerShell as administrator, with the same account that ran `setup`. Adjust the path in the first line:
 

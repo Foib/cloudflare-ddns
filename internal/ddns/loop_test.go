@@ -25,12 +25,12 @@ func TestDelay(t *testing.T) {
 
 	for interval, want := range tests {
 		for failures, w := range want {
-			if got := delay(interval, failures); got != w {
+			if got := Delay(interval, failures); got != w {
 				t.Errorf("interval %s, %d failures: %s, want %s", interval, failures, got, w)
 			}
 		}
 
-		if got := delay(interval, 1_000_000); got != interval {
+		if got := Delay(interval, 1_000_000); got != interval {
 			t.Errorf("interval %s, many failures: %s", interval, got)
 		}
 	}

@@ -36,9 +36,11 @@ Usage:
   cloudflare-ddns check  [-config path]              check configuration, IP detection and DNS access
   cloudflare-ddns once   [-config path] [-dry-run]   update records once and exit
   cloudflare-ddns run    [-config path] [-dry-run]   keep records up to date
+  cloudflare-ddns gui    [-config path] [-dry-run]   like run, with a tray icon and a control window (Windows)
   cloudflare-ddns version                            print the version
 
 With -verbose, run also logs records that are already up to date.
+With -hidden, gui starts with only the tray icon.
 
 The API token is read from CLOUDFLARE_API_TOKEN, from the file named by
 CLOUDFLARE_API_TOKEN_FILE, or from where setup saved it, in this order.
@@ -57,6 +59,7 @@ type app struct {
 	paths          func() (config.Paths, error)
 	detect         func(context.Context, publicip.Family) (netip.Addr, error)
 	newDNS         func(config.Token) dnsClient
+	alert          func(string) // shows a problem when gui can't start, may be nil
 }
 
 type dnsClient interface {
@@ -75,6 +78,7 @@ func main() {
 		paths:      config.DefaultPaths,
 		detect:     publicip.New().Detect,
 		newDNS:     func(token config.Token) dnsClient { return cloudflare.New(token) },
+		alert:      showAlert,
 	}
 
 	os.Exit(a.run(os.Args[1:]))
@@ -92,7 +96,7 @@ func (a *app) run(args []string) int {
 	command, args := args[0], args[1:]
 
 	switch command {
-	case "run", "once", "check":
+	case "run", "once", "check", "gui":
 	case "setup", "version":
 		if len(args) > 0 {
 			return usageError(stderr, command+" takes no arguments")
@@ -123,6 +127,11 @@ func (a *app) run(args []string) int {
 		return usageError(stderr, err.Error())
 	}
 
+	if command == "gui" && !guiAvailable {
+		fmt.Fprintln(stderr, "The control window is only available on Windows. Use run instead.")
+		return exitUsage
+	}
+
 	// Without a home folder, as in some services, there are no default paths.
 	// That only matters if one is needed.
 	paths, pathsErr := a.paths()
@@ -132,6 +141,12 @@ func (a *app) run(args []string) int {
 	creds, tokenErr := config.LoadToken(a.getenv, paths.Token)
 	if err := errors.Join(cfgErr, tokenErr); err != nil {
 		fmt.Fprintln(stderr, err)
+
+		// Started from a shortcut, gui has nowhere else to show it.
+		if command == "gui" && a.alert != nil {
+			a.alert(err.Error())
+		}
+
 		return exitUsage
 	}
 
@@ -151,6 +166,14 @@ func (a *app) run(args []string) int {
 
 	case "once":
 		return a.once(ctx, cfg, creds, opts.dryRun)
+
+	case "gui":
+		configFile := opts.configPath
+		if configFile == "" {
+			configFile = paths.Config
+		}
+
+		return a.gui(ctx, cfg, creds, opts, configFile)
 
 	default:
 		return a.daemon(ctx, cfg, creds, opts)
@@ -264,6 +287,7 @@ type options struct {
 	configPath string // empty means the default
 	dryRun     bool
 	verbose    bool
+	hidden     bool // gui only
 }
 
 func parseFlags(command string, args []string) (options, error) {
@@ -279,6 +303,10 @@ func parseFlags(command string, args []string) (options, error) {
 
 	if command == "run" {
 		flags.BoolVar(&opts.verbose, "verbose", false, "")
+	}
+
+	if command == "gui" {
+		flags.BoolVar(&opts.hidden, "hidden", false, "")
 	}
 
 	if err := flags.Parse(args); err != nil {

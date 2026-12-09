@@ -21,7 +21,7 @@ func (u *Updater) Loop(ctx context.Context) {
 			failures++
 		}
 
-		timer := time.NewTimer(delay(u.Config.Interval, failures))
+		timer := time.NewTimer(Delay(u.Config.Interval, failures))
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
@@ -31,9 +31,9 @@ func (u *Updater) Loop(ctx context.Context) {
 	}
 }
 
-// delay returns how long to wait before the next cycle. It doubles with each
+// Delay returns how long to wait before the next cycle. It doubles with each
 // failure, up to the interval, because many failures don't go away by themselves.
-func delay(interval time.Duration, failures int) time.Duration {
+func Delay(interval time.Duration, failures int) time.Duration {
 	if failures == 0 {
 		return interval
 	}

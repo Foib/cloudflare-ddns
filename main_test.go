@@ -88,6 +88,7 @@ func TestRun(t *testing.T) {
 		"unknown flag":      {args: []string{"run", "-x"}, code: exitUsage, stderr: "-x"},
 		"extra argument":    {args: []string{"check", "x"}, code: exitUsage, stderr: `unexpected argument "x"`},
 		"check has no dry":  {args: []string{"check", "-dry-run"}, code: exitUsage, stderr: "dry-run"},
+		"hidden is for gui": {args: []string{"run", "-hidden"}, code: exitUsage, stderr: "-hidden"},
 		"version":           {args: []string{"version"}, noToken: true, code: exitOK, stdout: versionString()},
 		"version arguments": {args: []string{"version", "x"}, code: exitUsage, stderr: "no arguments"},
 		"check valid": {
